@@ -1,0 +1,1206 @@
+// Smart School Management System — PostgreSQL schema
+// Multi-tenancy: every tenant-owned row carries schoolId; all service-layer
+// queries are scoped by the schoolId of the authenticated session.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────────────────────── Tenancy ─────────────────────────────
+
+model School {
+  id         String    @id @default(cuid())
+  name       String
+  slug       String    @unique
+  code       String    @unique // short code used in numbering, e.g. "GVS"
+  domain     String?   @unique // custom host for public website resolution
+  email      String?
+  phone      String?
+  address    String?
+  city       String?
+  state      String?
+  pincode    String?
+  logoFileId String?
+  timezone   String    @default("Asia/Kolkata")
+  currency   String    @default("INR")
+  isActive   Boolean   @default(true)
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+  deletedAt  DateTime?
+
+  branches      Branch[]
+  settings      SchoolSettings?
+  academicYears AcademicYear[]
+  userRoles     UserRole[]
+  users         User[]
+}
+
+model Branch {
+  id        String    @id @default(cuid())
+  schoolId  String
+  name      String
+  code      String
+  address   String?
+  phone     String?
+  isMain    Boolean   @default(false)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+  school    School    @relation(fields: [schoolId], references: [id])
+  classes   Class[]
+
+  @@unique([schoolId, code])
+}
+
+model SchoolSettings {
+  id                     String     @id @default(cuid())
+  schoolId               String     @unique
+  tagline                String?
+  principalName          String?
+  absenceNotifyTime      String     @default("10:00") // HH:mm in school timezone
+  feeReminderOffsets     Int[]      @default([-7, -3, 0, 3]) // days relative to due date
+  feeReminderCustomDates DateTime[] @db.Date
+  feeReminderTime        String     @default("09:00")
+  lateFeeGraceDays       Int        @default(0)
+  passPercentage         Decimal    @default(33) @db.Decimal(5, 2)
+  gradingScale           Json // [{ min: 91, grade: "A1", remark: "Outstanding" }, ...]
+  receiptFooter          String?
+  socialLinks            Json? // { facebook, instagram, youtube, x }
+  mapEmbedUrl            String?
+  dataRetentionDays      Int        @default(365) // notification/audit log retention
+  updatedAt              DateTime   @updatedAt
+  school                 School     @relation(fields: [schoolId], references: [id])
+}
+
+model IntegrationSetting {
+  id          String   @id @default(cuid())
+  schoolId    String? // null = global (super admin)
+  provider    String // "razorpay" | "whatsapp" | "smtp"
+  enabled     Boolean  @default(true)
+  config      Json // non-secret config (ids, sender, etc.)
+  secretsEnc  String? // AES-256-GCM encrypted JSON of secrets
+  updatedById String?
+  updatedAt   DateTime @updatedAt
+  createdAt   DateTime @default(now())
+
+  @@unique([schoolId, provider])
+}
+
+// Atomic per-school counters for human-readable numbers (ADM-2026-000125 etc.)
+model Counter {
+  schoolId String
+  key      String
+  value    Int    @default(0)
+
+  @@id([schoolId, key])
+}
+
+// ───────────────────────────── Identity & RBAC ─────────────────────────────
+
+model User {
+  id                 String    @id @default(cuid())
+  schoolId           String? // home school (null for super admins)
+  email              String?   @unique
+  phone              String?
+  username           String    @unique
+  name               String
+  passwordHash       String?
+  isActive           Boolean   @default(true)
+  mfaEnabled         Boolean   @default(false)
+  mfaSecretEnc       String?
+  failedLogins       Int       @default(0)
+  lockedUntil        DateTime?
+  lastLoginAt        DateTime?
+  mustChangePassword Boolean   @default(false)
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+  deletedAt          DateTime?
+
+  school   School?     @relation(fields: [schoolId], references: [id])
+  roles    UserRole[]
+  sessions Session[]
+  tokens   UserToken[]
+  parent   Parent?
+  student  Student?
+  staff    Staff?
+
+  @@index([schoolId])
+}
+
+model Role {
+  id          String           @id @default(cuid())
+  key         String           @unique // SUPER_ADMIN, SCHOOL_ADMIN, RECEPTIONIST, TEACHER, ACCOUNTANT, PARENT, STUDENT
+  name        String
+  description String?
+  isSystem    Boolean          @default(true)
+  permissions RolePermission[]
+  users       UserRole[]
+}
+
+model Permission {
+  id          String           @id @default(cuid())
+  key         String           @unique // e.g. "students.write"
+  description String?
+  roles       RolePermission[]
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+}
+
+model UserRole {
+  id       String  @id @default(cuid())
+  userId   String
+  roleId   String
+  schoolId String? // null only for SUPER_ADMIN
+  user     User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role     Role    @relation(fields: [roleId], references: [id])
+  school   School? @relation(fields: [schoolId], references: [id])
+
+  @@unique([userId, roleId, schoolId])
+}
+
+model Session {
+  id         String   @id @default(cuid())
+  tokenHash  String   @unique
+  userId     String
+  schoolId   String? // active school for the session
+  mfaPending Boolean  @default(false)
+  ip         String?
+  userAgent  String?
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  lastSeenAt DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model UserToken {
+  id        String    @id @default(cuid())
+  userId    String
+  type      String // ACTIVATE | RESET_PASSWORD
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  schoolId  String?
+  userId    String?
+  action    String // e.g. "attendance.correct"
+  entity    String
+  entityId  String?
+  before    Json?
+  after     Json?
+  ip        String?
+  createdAt DateTime @default(now())
+
+  @@index([schoolId, createdAt])
+  @@index([entity, entityId])
+}
+
+// ───────────────────────────── Files ─────────────────────────────
+
+model FileObject {
+  id            String              @id @default(cuid())
+  schoolId      String
+  storageKey    String              @unique
+  originalName  String
+  mimeType      String
+  size          Int
+  isPublic      Boolean             @default(false) // public website images only
+  uploadedById  String?
+  createdAt     DateTime            @default(now())
+  deletedAt     DateTime?
+  admissionDocs AdmissionDocument[]
+
+  @@index([schoolId])
+}
+
+// ───────────────────────────── Academics ─────────────────────────────
+
+model AcademicYear {
+  id        String   @id @default(cuid())
+  schoolId  String
+  name      String // "2026-27"
+  startDate DateTime @db.Date
+  endDate   DateTime @db.Date
+  isCurrent Boolean  @default(false)
+  createdAt DateTime @default(now())
+  school    School   @relation(fields: [schoolId], references: [id])
+
+  classes     Class[]
+  enrollments StudentEnrollment[]
+
+  @@unique([schoolId, name])
+}
+
+model Class {
+  id             String         @id @default(cuid())
+  schoolId       String
+  academicYearId String
+  branchId       String?
+  name           String // "Class 5"
+  numericLevel   Int // ordering, e.g. 5 (LKG = -1, UKG = 0)
+  createdAt      DateTime       @default(now())
+  deletedAt      DateTime?
+  academicYear   AcademicYear   @relation(fields: [academicYearId], references: [id])
+  branch         Branch?        @relation(fields: [branchId], references: [id])
+  sections       Section[]
+  subjects       ClassSubject[]
+  feeStructures  FeeStructure[]
+
+  @@unique([academicYearId, name])
+  @@index([schoolId])
+}
+
+model Section {
+  id             String              @id @default(cuid())
+  schoolId       String
+  classId        String
+  name           String // "A"
+  capacity       Int                 @default(40)
+  classTeacherId String?
+  createdAt      DateTime            @default(now())
+  deletedAt      DateTime?
+  class          Class               @relation(fields: [classId], references: [id])
+  classTeacher   Teacher?            @relation("ClassTeacher", fields: [classTeacherId], references: [id])
+  enrollments    StudentEnrollment[]
+  assignments    TeacherAssignment[]
+  timetable      Timetable[]
+
+  @@unique([classId, name])
+  @@index([schoolId])
+}
+
+model Subject {
+  id        String         @id @default(cuid())
+  schoolId  String
+  name      String
+  code      String
+  createdAt DateTime       @default(now())
+  deletedAt DateTime?
+  classes   ClassSubject[]
+
+  @@unique([schoolId, code])
+}
+
+model ClassSubject {
+  classId   String
+  subjectId String
+  class     Class   @relation(fields: [classId], references: [id], onDelete: Cascade)
+  subject   Subject @relation(fields: [subjectId], references: [id])
+
+  @@id([classId, subjectId])
+}
+
+// ───────────────────────────── People ─────────────────────────────
+
+enum Gender {
+  MALE
+  FEMALE
+  OTHER
+}
+
+enum StudentStatus {
+  ACTIVE
+  INACTIVE
+  ALUMNI
+  TRANSFERRED
+}
+
+model Student {
+  id          String        @id @default(cuid())
+  schoolId    String
+  userId      String?       @unique
+  admissionNo String
+  firstName   String
+  lastName    String
+  dob         DateTime      @db.Date
+  gender      Gender
+  bloodGroup  String?
+  nationality String        @default("Indian")
+  address     String?
+  photoFileId String?
+  admissionId String?       @unique
+  status      StudentStatus @default(ACTIVE)
+  joinedOn    DateTime      @default(now()) @db.Date
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+  deletedAt   DateTime?
+
+  user        User?                @relation(fields: [userId], references: [id])
+  parents     StudentParent[]
+  enrollments StudentEnrollment[]
+  attendance  Attendance[]
+  invoices    StudentInvoice[]
+  marks       Mark[]
+  reportCards ReportCard[]
+  discounts   StudentDiscount[]
+  submissions HomeworkSubmission[]
+
+  @@unique([schoolId, admissionNo])
+  @@index([schoolId, lastName])
+}
+
+model StudentEnrollment {
+  id             String       @id @default(cuid())
+  schoolId       String
+  studentId      String
+  academicYearId String
+  sectionId      String
+  rollNo         Int?
+  createdAt      DateTime     @default(now())
+  student        Student      @relation(fields: [studentId], references: [id])
+  academicYear   AcademicYear @relation(fields: [academicYearId], references: [id])
+  section        Section      @relation(fields: [sectionId], references: [id])
+
+  @@unique([studentId, academicYearId])
+  @@unique([sectionId, rollNo])
+  @@index([schoolId, academicYearId])
+}
+
+model Parent {
+  id             String          @id @default(cuid())
+  schoolId       String
+  userId         String?         @unique
+  name           String
+  occupation     String?
+  phone          String
+  whatsappNumber String?
+  email          String?
+  address        String?
+  whatsappOptIn  Boolean         @default(false)
+  optInAt        DateTime?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  deletedAt      DateTime?
+  user           User?           @relation(fields: [userId], references: [id])
+  students       StudentParent[]
+
+  @@unique([schoolId, phone])
+  @@index([schoolId])
+}
+
+model StudentParent {
+  studentId String
+  parentId  String
+  relation  String // FATHER | MOTHER | GUARDIAN
+  isPrimary Boolean @default(false)
+  student   Student @relation(fields: [studentId], references: [id])
+  parent    Parent  @relation(fields: [parentId], references: [id])
+
+  @@id([studentId, parentId])
+  @@index([parentId])
+}
+
+enum StaffType {
+  TEACHING
+  NON_TEACHING
+}
+
+model Staff {
+  id             String             @id @default(cuid())
+  schoolId       String
+  userId         String?            @unique
+  employeeId     String
+  name           String
+  type           StaffType
+  designation    String
+  department     String?
+  qualifications String?
+  phone          String
+  email          String?
+  address        String?
+  joinedOn       DateTime           @db.Date
+  photoFileId    String?
+  isActive       Boolean            @default(true)
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  deletedAt      DateTime?
+  user           User?              @relation(fields: [userId], references: [id])
+  teacher        Teacher?
+  leaves         LeaveApplication[]
+  attendance     StaffAttendance[]
+
+  @@unique([schoolId, employeeId])
+}
+
+model Teacher {
+  id             String              @id @default(cuid())
+  schoolId       String
+  staffId        String              @unique
+  specialization String?
+  bio            String?
+  showOnWebsite  Boolean             @default(false)
+  staff          Staff               @relation(fields: [staffId], references: [id])
+  assignments    TeacherAssignment[]
+  classSections  Section[]           @relation("ClassTeacher")
+  timetable      Timetable[]
+  homework       Homework[]
+
+  @@index([schoolId])
+}
+
+model TeacherAssignment {
+  id        String  @id @default(cuid())
+  schoolId  String
+  teacherId String
+  sectionId String
+  subjectId String
+  teacher   Teacher @relation(fields: [teacherId], references: [id])
+  section   Section @relation(fields: [sectionId], references: [id])
+
+  @@unique([sectionId, subjectId])
+  @@index([teacherId])
+}
+
+model StaffAttendance {
+  id         String           @id @default(cuid())
+  schoolId   String
+  staffId    String
+  date       DateTime         @db.Date
+  status     AttendanceStatus
+  markedById String?
+  staff      Staff            @relation(fields: [staffId], references: [id])
+
+  @@unique([staffId, date])
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+model LeaveApplication {
+  id           String      @id @default(cuid())
+  schoolId     String
+  staffId      String
+  leaveType    String // CASUAL | SICK | EARNED | OTHER
+  fromDate     DateTime    @db.Date
+  toDate       DateTime    @db.Date
+  reason       String
+  status       LeaveStatus @default(PENDING)
+  reviewedById String?
+  reviewNote   String?
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+  staff        Staff       @relation(fields: [staffId], references: [id])
+
+  @@index([schoolId, status])
+}
+
+model Timetable {
+  id             String   @id @default(cuid())
+  schoolId       String
+  academicYearId String
+  sectionId      String
+  dayOfWeek      Int // 1 = Monday … 6 = Saturday
+  period         Int
+  startTime      String // "09:00"
+  endTime        String
+  subjectId      String
+  teacherId      String?
+  section        Section  @relation(fields: [sectionId], references: [id])
+  teacher        Teacher? @relation(fields: [teacherId], references: [id])
+
+  @@unique([sectionId, dayOfWeek, period])
+  @@unique([teacherId, academicYearId, dayOfWeek, period])
+}
+
+// ───────────────────────────── Admissions & Enquiries ─────────────────────────────
+
+enum AdmissionStatus {
+  SUBMITTED
+  UNDER_REVIEW
+  DOCUMENTS_REQUESTED
+  APPROVED
+  REJECTED
+  ENROLLED
+  WITHDRAWN
+}
+
+model Admission {
+  id                 String          @id @default(cuid())
+  schoolId           String
+  applicationNo      String          @unique
+  academicYearId     String
+  applyingClassId    String
+  status             AdmissionStatus @default(SUBMITTED)
+  dedupeHash         String // normalized name+dob+mobile+year
+  // student
+  studentFirstName   String
+  studentLastName    String
+  dob                DateTime        @db.Date
+  gender             Gender
+  nationality        String
+  bloodGroup         String?
+  previousSchool     String?
+  previousClass      String?
+  // parents
+  fatherName         String?
+  fatherOccupation   String?
+  motherName         String?
+  motherOccupation   String?
+  guardianName       String?
+  primaryContactName String
+  mobile             String
+  whatsappNumber     String?
+  email              String?
+  whatsappOptIn      Boolean         @default(false)
+  // address
+  addressLine        String
+  city               String
+  state              String
+  pincode            String
+  // review
+  reviewNote         String?
+  reviewedById       String?
+  studentId          String?
+  submittedIp        String?
+  createdAt          DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
+  deletedAt          DateTime?
+
+  documents AdmissionDocument[]
+  history   AdmissionHistory[]
+
+  @@unique([schoolId, dedupeHash])
+  @@index([schoolId, status])
+  @@index([schoolId, createdAt])
+}
+
+model AdmissionDocument {
+  id          String     @id @default(cuid())
+  admissionId String
+  type        String // PHOTO | BIRTH_CERTIFICATE | TRANSFER_CERTIFICATE | ACADEMIC_RECORD | ADDRESS_PROOF | OTHER
+  fileId      String
+  status      String     @default("PENDING") // PENDING | VERIFIED | REJECTED
+  note        String?
+  createdAt   DateTime   @default(now())
+  admission   Admission  @relation(fields: [admissionId], references: [id], onDelete: Cascade)
+  file        FileObject @relation(fields: [fileId], references: [id])
+}
+
+model AdmissionHistory {
+  id          String           @id @default(cuid())
+  admissionId String
+  fromStatus  AdmissionStatus?
+  toStatus    AdmissionStatus
+  note        String?
+  actorId     String?
+  createdAt   DateTime         @default(now())
+  admission   Admission        @relation(fields: [admissionId], references: [id], onDelete: Cascade)
+}
+
+model Enquiry {
+  id              String   @id @default(cuid())
+  schoolId        String
+  type            String // ADMISSION | GENERAL
+  name            String
+  phone           String
+  email           String?
+  message         String
+  classInterested String?
+  status          String   @default("NEW") // NEW | CONTACTED | CLOSED
+  notes           String?
+  handledById     String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([schoolId, status])
+}
+
+// ───────────────────────────── Fees & Payments ─────────────────────────────
+
+enum FeeCategoryType {
+  ADMISSION
+  TUITION
+  TERM
+  EXAMINATION
+  TRANSPORT
+  LIBRARY
+  LABORATORY
+  SPORTS
+  MISCELLANEOUS
+  LATE_FEE
+}
+
+model FeeCategory {
+  id          String             @id @default(cuid())
+  schoolId    String
+  name        String
+  type        FeeCategoryType
+  description String?
+  isActive    Boolean            @default(true)
+  createdAt   DateTime           @default(now())
+  items       FeeStructureItem[]
+
+  @@unique([schoolId, name])
+}
+
+// One payable instalment for a class (e.g. "Term 1 — 2026-27"), made of category items.
+model FeeStructure {
+  id             String             @id @default(cuid())
+  schoolId       String
+  academicYearId String
+  classId        String
+  name           String
+  dueDate        DateTime           @db.Date
+  lateFeeAmount  Decimal            @default(0) @db.Decimal(12, 2) // flat penalty once overdue
+  allowPartial   Boolean            @default(true)
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  deletedAt      DateTime?
+  class          Class              @relation(fields: [classId], references: [id])
+  items          FeeStructureItem[]
+  invoices       StudentInvoice[]
+
+  @@unique([classId, name])
+  @@index([schoolId, academicYearId])
+}
+
+model FeeStructureItem {
+  id             String       @id @default(cuid())
+  feeStructureId String
+  categoryId     String
+  amount         Decimal      @db.Decimal(12, 2)
+  feeStructure   FeeStructure @relation(fields: [feeStructureId], references: [id], onDelete: Cascade)
+  category       FeeCategory  @relation(fields: [categoryId], references: [id])
+
+  @@unique([feeStructureId, categoryId])
+}
+
+// Scholarships, discounts and concessions applied when invoices are generated.
+model StudentDiscount {
+  id             String   @id @default(cuid())
+  schoolId       String
+  studentId      String
+  academicYearId String
+  categoryId     String? // null = applies to all categories
+  kind           String // SCHOLARSHIP | DISCOUNT | CONCESSION
+  percent        Decimal? @db.Decimal(5, 2)
+  amount         Decimal? @db.Decimal(12, 2)
+  reason         String
+  approvedById   String?
+  createdAt      DateTime @default(now())
+  student        Student  @relation(fields: [studentId], references: [id])
+
+  @@index([studentId, academicYearId])
+}
+
+enum InvoiceStatus {
+  UNPAID
+  PARTIAL
+  PAID
+  CANCELLED
+}
+
+model StudentInvoice {
+  id               String        @id @default(cuid())
+  schoolId         String
+  invoiceNo        String        @unique
+  studentId        String
+  academicYearId   String
+  feeStructureId   String?
+  title            String
+  dueDate          DateTime      @db.Date
+  subtotal         Decimal       @db.Decimal(12, 2)
+  discountTotal    Decimal       @default(0) @db.Decimal(12, 2)
+  lateFee          Decimal       @default(0) @db.Decimal(12, 2)
+  total            Decimal       @db.Decimal(12, 2)
+  amountPaid       Decimal       @default(0) @db.Decimal(12, 2)
+  status           InvoiceStatus @default(UNPAID)
+  lateFeeAppliedAt DateTime?
+  createdById      String?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+  student          Student       @relation(fields: [studentId], references: [id])
+  feeStructure     FeeStructure? @relation(fields: [feeStructureId], references: [id])
+  items            InvoiceItem[]
+  payments         Payment[]
+
+  @@unique([studentId, feeStructureId])
+  @@index([schoolId, status, dueDate])
+}
+
+model InvoiceItem {
+  id          String         @id @default(cuid())
+  invoiceId   String
+  categoryId  String?
+  description String
+  amount      Decimal        @db.Decimal(12, 2)
+  discount    Decimal        @default(0) @db.Decimal(12, 2)
+  invoice     StudentInvoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+}
+
+enum PaymentStatus {
+  CREATED // gateway order created, awaiting payment
+  CAPTURED // verified success
+  FAILED
+  REFUNDED
+  PARTIALLY_REFUNDED
+}
+
+enum PaymentMethod {
+  RAZORPAY
+  CASH
+  CHEQUE
+  BANK_TRANSFER
+  UPI_OFFLINE
+}
+
+model Payment {
+  id               String         @id @default(cuid())
+  schoolId         String
+  invoiceId        String
+  amount           Decimal        @db.Decimal(12, 2)
+  method           PaymentMethod
+  status           PaymentStatus  @default(CREATED)
+  gatewayOrderId   String?        @unique
+  gatewayPaymentId String?        @unique
+  gatewayMethod    String? // upi | card | netbanking | wallet (from gateway)
+  referenceNo      String? // cheque / bank ref for offline payments
+  failureReason    String?
+  verifiedVia      String? // CHECKOUT_SIGNATURE | WEBHOOK | RECONCILIATION | OFFLINE_ENTRY
+  paidAt           DateTime?
+  recordedById     String?
+  initiatedById    String?
+  refundedAmount   Decimal        @default(0) @db.Decimal(12, 2)
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+  invoice          StudentInvoice @relation(fields: [invoiceId], references: [id])
+  receipt          FeeReceipt?
+  refunds          Refund[]
+
+  @@index([schoolId, status, createdAt])
+}
+
+model PaymentWebhookEvent {
+  id          String    @id @default(cuid())
+  provider    String // razorpay
+  eventId     String    @unique // x-razorpay-event-id (idempotency)
+  eventType   String
+  signatureOk Boolean
+  payload     Json
+  processedAt DateTime?
+  error       String?
+  createdAt   DateTime  @default(now())
+}
+
+model FeeReceipt {
+  id           String   @id @default(cuid())
+  schoolId     String
+  receiptNo    String   @unique
+  paymentId    String   @unique
+  balanceAfter Decimal  @db.Decimal(12, 2)
+  issuedAt     DateTime @default(now())
+  payment      Payment  @relation(fields: [paymentId], references: [id])
+}
+
+model Refund {
+  id              String   @id @default(cuid())
+  schoolId        String
+  paymentId       String
+  amount          Decimal  @db.Decimal(12, 2)
+  reason          String
+  status          String // PENDING | PROCESSED | FAILED
+  gatewayRefundId String?  @unique
+  error           String?
+  createdById     String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  payment         Payment  @relation(fields: [paymentId], references: [id])
+}
+
+// ───────────────────────────── Attendance ─────────────────────────────
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LATE
+  LEAVE
+}
+
+model Attendance {
+  id             String           @id @default(cuid())
+  schoolId       String
+  studentId      String
+  sectionId      String
+  academicYearId String
+  date           DateTime         @db.Date
+  status         AttendanceStatus
+  remark         String?
+  markedById     String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+  student        Student          @relation(fields: [studentId], references: [id])
+
+  @@unique([studentId, date])
+  @@index([sectionId, date])
+  @@index([schoolId, date])
+}
+
+// One row per (student, date) absence alert: the uniqueness is the duplicate guard.
+model AttendanceNotification {
+  id              String   @id @default(cuid())
+  schoolId        String
+  studentId       String
+  date            DateTime @db.Date
+  notificationIds String[]
+  status          String   @default("SCHEDULED") // SCHEDULED | CANCELLED | DISPATCHED
+  scheduledFor    DateTime
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([studentId, date])
+}
+
+// ───────────────────────────── Examinations ─────────────────────────────
+
+enum ExamType {
+  UNIT_TEST
+  MONTHLY
+  QUARTERLY
+  HALF_YEARLY
+  ANNUAL
+  MIDTERM
+  PRACTICAL
+}
+
+enum ExamStatus {
+  DRAFT
+  SCHEDULED
+  MARKS_ENTRY
+  PENDING_APPROVAL
+  APPROVED
+  PUBLISHED
+}
+
+model Examination {
+  id             String        @id @default(cuid())
+  schoolId       String
+  academicYearId String
+  classId        String
+  name           String
+  type           ExamType
+  startDate      DateTime      @db.Date
+  endDate        DateTime      @db.Date
+  status         ExamStatus    @default(DRAFT)
+  approvedById   String?
+  approvedAt     DateTime?
+  publishedAt    DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  subjects       ExamSubject[]
+  reportCards    ReportCard[]
+
+  @@unique([classId, name])
+  @@index([schoolId, academicYearId])
+}
+
+model ExamSubject {
+  id            String      @id @default(cuid())
+  examinationId String
+  subjectId     String
+  maxMarks      Decimal     @db.Decimal(6, 2)
+  passMarks     Decimal     @db.Decimal(6, 2)
+  examDate      DateTime?   @db.Date
+  examination   Examination @relation(fields: [examinationId], references: [id], onDelete: Cascade)
+  marks         Mark[]
+
+  @@unique([examinationId, subjectId])
+}
+
+enum MarkStatus {
+  DRAFT
+  SUBMITTED
+  APPROVED
+}
+
+model Mark {
+  id            String      @id @default(cuid())
+  schoolId      String
+  examSubjectId String
+  studentId     String
+  marksObtained Decimal?    @db.Decimal(6, 2)
+  isAbsent      Boolean     @default(false)
+  status        MarkStatus  @default(DRAFT)
+  remark        String?
+  enteredById   String?
+  updatedAt     DateTime    @updatedAt
+  examSubject   ExamSubject @relation(fields: [examSubjectId], references: [id], onDelete: Cascade)
+  student       Student     @relation(fields: [studentId], references: [id])
+
+  @@unique([examSubjectId, studentId])
+}
+
+model ReportCard {
+  id                String      @id @default(cuid())
+  schoolId          String
+  examinationId     String
+  studentId         String
+  sectionId         String
+  totalObtained     Decimal     @db.Decimal(8, 2)
+  totalMax          Decimal     @db.Decimal(8, 2)
+  percentage        Decimal     @db.Decimal(5, 2)
+  grade             String
+  result            String // PASS | FAIL
+  rank              Int?
+  attendancePresent Int         @default(0)
+  attendanceTotal   Int         @default(0)
+  teacherRemarks    String?
+  principalRemarks  String?
+  generatedAt       DateTime    @default(now())
+  examination       Examination @relation(fields: [examinationId], references: [id], onDelete: Cascade)
+  student           Student     @relation(fields: [studentId], references: [id])
+
+  @@unique([examinationId, studentId])
+}
+
+// ───────────────────────────── Announcements & Homework ─────────────────────────────
+
+enum AnnouncementType {
+  GENERAL
+  HOLIDAY
+  EXAMINATION
+  PARENT_MEETING
+  EVENT
+  FEE_REMINDER
+  EMERGENCY
+  TRANSPORT
+}
+
+enum AnnouncementStatus {
+  DRAFT
+  SCHEDULED
+  PUBLISHED
+  CANCELLED
+}
+
+model Announcement {
+  id            String                  @id @default(cuid())
+  schoolId      String
+  type          AnnouncementType
+  title         String
+  body          String
+  audience      String                  @default("ALL") // ALL | TARGETED | STAFF
+  status        AnnouncementStatus      @default(DRAFT)
+  publishAt     DateTime?
+  publishedAt   DateTime?
+  eventDate     DateTime?               @db.Date // holiday / meeting / event date
+  eventEndDate  DateTime?               @db.Date
+  showOnWebsite Boolean                 @default(true)
+  notifyParents Boolean                 @default(true)
+  attachmentIds String[]
+  createdById   String?
+  createdAt     DateTime                @default(now())
+  updatedAt     DateTime                @updatedAt
+  recipients    AnnouncementRecipient[]
+
+  @@index([schoolId, status, publishedAt])
+}
+
+// Targeting: which classes / sections an announcement is for (empty = everyone).
+model AnnouncementRecipient {
+  id             String       @id @default(cuid())
+  announcementId String
+  classId        String?
+  sectionId      String?
+  announcement   Announcement @relation(fields: [announcementId], references: [id], onDelete: Cascade)
+
+  @@index([announcementId])
+}
+
+model Homework {
+  id              String               @id @default(cuid())
+  schoolId        String
+  teacherId       String
+  sectionId       String
+  subjectId       String
+  title           String
+  description     String
+  dueDate         DateTime
+  attachmentIds   String[]
+  allowSubmission Boolean              @default(true)
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+  deletedAt       DateTime?
+  teacher         Teacher              @relation(fields: [teacherId], references: [id])
+  submissions     HomeworkSubmission[]
+
+  @@index([sectionId, dueDate])
+}
+
+model HomeworkSubmission {
+  id            String    @id @default(cuid())
+  homeworkId    String
+  studentId     String
+  text          String?
+  attachmentIds String[]
+  status        String    @default("SUBMITTED") // SUBMITTED | REVIEWED | COMPLETED
+  feedback      String?
+  submittedAt   DateTime  @default(now())
+  reviewedAt    DateTime?
+  homework      Homework  @relation(fields: [homeworkId], references: [id], onDelete: Cascade)
+  student       Student   @relation(fields: [studentId], references: [id])
+
+  @@unique([homeworkId, studentId])
+}
+
+// ───────────────────────────── Notifications ─────────────────────────────
+
+enum NotificationChannel {
+  WHATSAPP
+  EMAIL
+  IN_APP
+}
+
+enum NotificationStatus {
+  PENDING // waiting for scheduledAt
+  QUEUED // handed to the worker queue
+  SENDING
+  SENT // provider accepted (WhatsApp: message id returned)
+  DELIVERED // provider delivery receipt
+  READ
+  FAILED // retries exhausted
+  CANCELLED // condition no longer holds (e.g. invoice paid, absence corrected)
+  NOT_CONFIGURED // channel credentials missing: nothing was sent
+  SKIPPED // no consent / no contact for this channel
+}
+
+model NotificationTemplate {
+  id               String              @id @default(cuid())
+  schoolId         String? // null = system default
+  eventType        String // ADMISSION_SUBMITTED, FEE_REMINDER, STUDENT_ABSENT ...
+  channel          NotificationChannel
+  providerTemplate String? // approved WhatsApp template name
+  language         String              @default("en")
+  subject          String?
+  body             String // text with {{variable}} placeholders
+  variables        String[] // ordered variable names (maps to WhatsApp body params)
+  isActive         Boolean             @default(true)
+  updatedAt        DateTime            @updatedAt
+
+  @@unique([schoolId, eventType, channel])
+}
+
+model Notification {
+  id                String              @id @default(cuid())
+  schoolId          String
+  eventType         String
+  channel           NotificationChannel
+  templateId        String?
+  recipientUserId   String?
+  recipientName     String?
+  recipientAddress  String? // phone (E.164) or email; null for IN_APP
+  title             String
+  body              String // rendered text
+  variables         Json
+  relatedType       String?
+  relatedId         String?
+  dedupeKey         String // idempotency key
+  scheduledAt       DateTime
+  status            NotificationStatus  @default(PENDING)
+  retryCount        Int                 @default(0)
+  maxRetries        Int                 @default(4)
+  nextAttemptAt     DateTime?
+  providerMessageId String?             @unique
+  lastError         String?
+  sentAt            DateTime?
+  deliveredAt       DateTime?
+  readAt            DateTime? // in-app read / WhatsApp read receipt
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+  logs              NotificationLog[]
+
+  @@unique([schoolId, dedupeKey])
+  @@index([status, scheduledAt])
+  @@index([recipientUserId, channel, createdAt])
+  @@index([relatedType, relatedId])
+}
+
+model NotificationLog {
+  id               String       @id @default(cuid())
+  notificationId   String
+  attempt          Int
+  status           String
+  detail           String?
+  providerResponse Json?
+  createdAt        DateTime     @default(now())
+  notification     Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+
+  @@index([notificationId])
+}
+
+// ───────────────────────────── Website CMS ─────────────────────────────
+
+model SiteBlock {
+  id          String   @id @default(cuid())
+  schoolId    String
+  key         String // hero, welcome, principal, vision, mission, about, academics, infrastructure, admissions, facilities
+  title       String?
+  subtitle    String?
+  body        String?
+  imageFileId String?
+  items       Json? // list content (programs, facilities, achievements…)
+  updatedById String?
+  updatedAt   DateTime @updatedAt
+
+  @@unique([schoolId, key])
+}
+
+model GalleryImage {
+  id        String    @id @default(cuid())
+  schoolId  String
+  fileId    String
+  caption   String?
+  album     String    @default("General")
+  sortOrder Int       @default(0)
+  createdAt DateTime  @default(now())
+  deletedAt DateTime?
+
+  @@index([schoolId, album])
+}
+
+model Event {
+  id          String    @id @default(cuid())
+  schoolId    String
+  title       String
+  description String
+  startsAt    DateTime
+  endsAt      DateTime?
+  location    String?
+  imageFileId String?
+  isPublic    Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  deletedAt   DateTime?
+
+  @@index([schoolId, startsAt])
+}
+
+model Testimonial {
+  id          String   @id @default(cuid())
+  schoolId    String
+  author      String
+  role        String // "Parent of Class 4 student"
+  quote       String
+  isPublished Boolean  @default(true)
+  createdAt   DateTime @default(now())
+}
