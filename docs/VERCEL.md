@@ -45,3 +45,7 @@ Each sweep processes up to 200 due notifications (oldest first); a large announc
 
 - Uploads are capped at 5 MB by the app; Vercel's request body limit is 4.5 MB, so files between 4.5 and 5 MB are rejected by the platform on Vercel.
 - Function timeout: cron routes allow 60 s. Large bulk Excel/PDF exports are bounded by the plan's function duration.
+
+## Reloading the demo school
+
+The demo accounts get `DEMO_PASSWORD` once, when the demo school is first loaded; changing the variable later does not change existing passwords. To reload the demo school (this **replaces all data**): keep `DEMO_SEED=1`, set `DEMO_PASSWORD`, add `DEMO_RESEED` with any word (e.g. `1`) and redeploy. The word is remembered, so later builds do not reload again; set a different word to reload once more.
