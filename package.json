@@ -9,7 +9,7 @@
     "dev": "next dev",
     "dev:all": "concurrently -n web,worker -c blue,magenta \"next dev\" \"npm run worker\"",
     "build": "prisma generate && next build",
-    "vercel-build": "prisma generate && prisma migrate deploy && tsx prisma/deploy-init.ts && next build",
+    "vercel-build": "prisma generate && DATABASE_URL=${DATABASE_URL_UNPOOLED:-$DATABASE_URL} prisma migrate deploy && DATABASE_URL=${DATABASE_URL_UNPOOLED:-$DATABASE_URL} tsx prisma/deploy-init.ts && next build",
     "start": "next start",
     "worker": "tsx src/worker/index.ts",
     "lint": "eslint",

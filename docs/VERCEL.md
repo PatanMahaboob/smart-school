@@ -28,7 +28,7 @@ The app runs on Vercel without Redis or the BullMQ worker ("no-worker mode"). Wh
    | First deploy, demo school | `DEMO_SEED=1` and `DEMO_PASSWORD=<10+ chars>` |
    | First deploy, real school | `BOOTSTRAP_ADMIN_EMAIL=<you>`; the one-time password is printed in the build log |
 
-   The first build runs migrations and then `prisma/deploy-init.ts`, which only does anything while the database has no school and no user. Later builds never touch the data.
+   Migrations and the first-deploy initialiser use `DATABASE_URL_UNPOOLED` (direct connection) when Neon provides it. The first build runs migrations and then `prisma/deploy-init.ts`, which only does anything while the database has no school and no user. Later builds never touch the data.
 5. **Redeploy** after adding the variables.
 6. **Integrations** (Razorpay, WhatsApp Cloud API, SMTP) are configured after sign-in in Settings → Integrations, or as env vars. Webhook URLs are `https://<domain>/api/webhooks/razorpay` and `https://<domain>/api/webhooks/whatsapp` — see [INTEGRATIONS.md](INTEGRATIONS.md). Until configured, those channels show *Not configured*; nothing is reported as sent.
 
