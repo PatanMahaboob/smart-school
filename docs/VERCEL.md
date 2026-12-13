@@ -5,7 +5,7 @@ The app runs on Vercel without Redis or the BullMQ worker ("no-worker mode"). Wh
 | Concern | With a server + worker | On Vercel |
 |---|---|---|
 | Database | PostgreSQL | Neon Postgres (Vercel Storage → Neon), injects `DATABASE_URL` |
-| Files | `local` disk or S3 | **Private Vercel Blob** (`STORAGE_DRIVER=blob`, picked automatically when `BLOB_READ_WRITE_TOKEN` is set). Files are never public URLs; they are streamed through the app's permission-checked `/api/files` routes. |
+| Files | `local` disk or S3 | **Private Vercel Blob** (`STORAGE_DRIVER=blob`, picked automatically when `BLOB_READ_WRITE_TOKEN` or `BLOB_STORE_ID` is set). Files are never public URLs; they are streamed through the app's permission-checked `/api/files` routes. |
 | Notifications due now | BullMQ job | Delivered right after the response (`after()`), in the same function |
 | Delayed notifications, retries, scheduled announcements | Worker, every minute | Swept at most once a minute per instance on API traffic, plus `/api/cron/minute` |
 | Fee reminders, late fees, payment reconciliation, retention | Worker schedules | `/api/cron/daily` (Vercel Cron, 03:00 IST, in `vercel.json`) |
@@ -16,7 +16,7 @@ The app runs on Vercel without Redis or the BullMQ worker ("no-worker mode"). Wh
 
 1. **Import the repository** in Vercel (New Project → your GitHub repo). The framework is detected as Next.js; `vercel.json` sets the build command.
 2. **Storage → Create → Neon (Postgres)**, connect it to the project (all environments). This adds `DATABASE_URL`.
-3. **Storage → Create → Blob**, access **Private**, connect it to the project. This adds `BLOB_READ_WRITE_TOKEN`.
+3. **Storage → Create → Blob**, access **Private**, connect it to the project. This adds `BLOB_STORE_ID` (newer stores, authenticated with Vercel OIDC) or `BLOB_READ_WRITE_TOKEN` (older stores); either works.
 4. **Settings → Environment Variables** (Production):
 
    | Variable | Value |

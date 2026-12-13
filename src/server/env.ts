@@ -12,7 +12,7 @@ const schema = z.object({
   DEFAULT_SCHOOL_SLUG: z.string().default("greenvalley"),
   SESSION_SECRET: z.string().min(32),
   ENCRYPTION_KEY: z.string().min(40), // base64 of 32 bytes
-  STORAGE_DRIVER: z.enum(["local", "s3", "blob"]).default(process.env.BLOB_READ_WRITE_TOKEN ? "blob" : "local"), // blob = private Vercel Blob (BLOB_READ_WRITE_TOKEN)
+  STORAGE_DRIVER: z.enum(["local", "s3", "blob"]).default(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID ? "blob" : "local"), // blob = private Vercel Blob (BLOB_READ_WRITE_TOKEN, or BLOB_STORE_ID with Vercel OIDC)
   STORAGE_DIR: z.string().default("./storage"),
   S3_BUCKET: z.string().optional(),
   S3_REGION: z.string().optional(),

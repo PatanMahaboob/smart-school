@@ -13,10 +13,25 @@
  */
 import { execFileSync } from "node:child_process";
 import { PrismaClient } from "@prisma/client";
+import { put } from "@vercel/blob";
 
 function requirePassword() {
   if (!process.env.DEMO_PASSWORD || process.env.DEMO_PASSWORD.length < 10) {
     throw new Error("deploy-init: DEMO_SEED=1 needs DEMO_PASSWORD (10+ characters) so the demo accounts are not left on the documented password.");
+  }
+}
+
+/** The demo load writes ~650 files; prove Blob accepts a write before any data is wiped. */
+async function checkBlobWritable() {
+  const usesBlob = process.env.STORAGE_DRIVER
+    ? process.env.STORAGE_DRIVER === "blob"
+    : Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID);
+  if (!usesBlob) return;
+  try {
+    await put("_deploy-check.txt", new Date().toISOString(), { access: "private", contentType: "text/plain", addRandomSuffix: false, allowOverwrite: true });
+    console.log("deploy-init: Blob storage accepted a test write.");
+  } catch (e) {
+    throw new Error(`deploy-init: Blob storage refused a test write, so the demo school was not loaded and no data was changed (${(e as Error).message}).`);
   }
 }
 
@@ -36,6 +51,7 @@ async function main() {
     await m.$disconnect();
     if (rows[0]?.value !== reseed) {
       requirePassword();
+      await checkBlobWritable();
       console.log(`deploy-init: DEMO_RESEED="${reseed}" is new, reloading the demo school (existing data is replaced)…`);
       run("prisma/seed.ts", { ALLOW_DEMO_SEED: "1" });
       const w = new PrismaClient();
@@ -52,6 +68,7 @@ async function main() {
   }
   if (process.env.DEMO_SEED === "1") {
     requirePassword();
+    await checkBlobWritable();
     console.log("deploy-init: empty database, loading demo data…");
     run("prisma/seed.ts", { ALLOW_DEMO_SEED: "1" });
     return;
